@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Лічильник відтискань</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8eef0;--ink:#10262e;--go:#0b6e69;--on:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#0f2027;--ink:#e4f0f2;--go:#5ad1c4;--on:#08201e}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;flex-direction:column;gap:12px;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));background:var(--bg);color:var(--ink);font:17px/1.4 -apple-system,sans-serif;text-align:center}
+#count{font:800 46vw/1 ui-rounded,-apple-system,sans-serif;font-variant-numeric:tabular-nums;margin:auto 0 0}
+#status{font-size:22px;min-height:62px;margin:0}
+#bar{height:14px;border:2px solid var(--go);border-radius:7px;overflow:hidden}
+#fill{height:100%;width:0;background:var(--go)}
+video{width:96px;height:128px;object-fit:cover;transform:scaleX(-1);border-radius:12px;align-self:center;margin-bottom:auto}
+button{font:600 22px -apple-system,sans-serif;padding:18px;border:0;border-radius:16px;background:var(--go);color:var(--on)}
+label{font-size:15px}input{width:100%;accent-color:var(--go)}
+</style>
+</head>
+<body>
+<div id="count">0</div>
+<p id="status">Покладіть телефон під обличчя й натисніть «Почати»</p>
+<div id="bar"><div id="fill"></div></div>
+<video id="video" playsinline muted></video>
+<label>Потрібна глибина: <span id="dv">70</span>%
+<input id="depth" type="range" min="50" max="85" value="70"></label>
+<button id="btn">Почати</button>
+<script type="module">
+const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const $=id=>document.getElementById(id);
+let detector,audio,lock,phase='idle',run=0;
+let count,top_,bottom,d,samples,down,until,lost;
+
+const status=t=>$('status').textContent=t;
+function say(t){const u=new SpeechSynthesisUtterance(t);u.lang='uk-UA';speechSynthesis.cancel();speechSynthesis.speak(u)}
+function beep(){const o=audio.createOscillator();o.connect(audio.destination);o.frequency.value=880;o.start();o.stop(audio.currentTime+.12)}
+async function wake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&phase!=='idle')wake()});
+$('depth').oninput=e=>$('dv').textContent=e.target.value;
+
+function stop(msg){
+  phase='idle';run++;
+  $('video').srcObject?.getTracks().forEach(t=>t.stop());
+  lock?.release();
+  $('btn').textContent='Почати';status(msg);
+}
+
+$('btn').onclick=async()=>{
+  if(phase!=='idle')return stop('Підхід завершено');
+  const my=++run;phase='load';
+  $('btn').textContent='Зупинити';$('count').textContent=count=0;
+  // звук і голос треба «розблокувати» дотиком
+  audio??=new AudioContext();audio.resume();say('Приготуйтеся');
+  status('Завантажую…');
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480}});
+    if(my!==run){stream.getTracks().forEach(t=>t.stop());return}
+    $('video').srcObject=stream;await $('video').play();
+    if(!detector){
+      const {FilesetResolver,FaceDetector}=await import(V+'/vision_bundle.mjs');
+      const files=await FilesetResolver.forVisionTasks(V+'/wasm');
+      detector=await FaceDetector.createFromOptions(files,{runningMode:'VIDEO',baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite'}});
+    }
+  }catch(e){if(my===run)stop('Не вдалося запустити: '+e.message+'. Перевірте інтернет і доступ до камери.');return}
+  if(my!==run)return;
+  wake();d=null;down=false;lost=false;samples=[];
+  phase='ready';until=performance.now()+5000;
+  status('Станьте в упор лежачи, обличчя над телефоном');
+  loop(my);
+};
+
+function loop(my){
+  if(my!==run)return;
+  const v=$('video'),now=performance.now();
+  const face=detector.detectForVideo(v,now).detections[0];
+  if(face){
+    // чим ближче обличчя, тим ширша рамка, тому відстань ≈ 1/ширина
+    const raw=v.videoWidth/face.boundingBox.width;
+    d=d===null||lost?raw:d*.6+raw*.4;
+  }
+  step(now,!!face);
+  lost=!face;
+  requestAnimationFrame(()=>loop(my));
+}
+
+function step(now,seen){
+  if(phase==='ready'&&now>until){
+    phase='cal';until=now+10000;say('Два повільні повтори');status('Калібрування: зробіть 2 повні повтори');
+  }else if(phase==='cal'){
+    if(seen)samples.push(d);
+    if(now<until)return;
+    samples.sort((a,b)=>a-b);
+    bottom=samples[Math.floor(samples.length*.05)];
+    top_=samples[Math.floor(samples.length*.95)];
+    if(samples.length<60||bottom>top_*.8){
+      samples=[];until=now+10000;say('Ще раз');status('Не бачу руху. Повторіть 2 повтори глибше');return;
+    }
+    phase='count';down=false;say('Рахую');status('Рахую повтори');
+  }else if(phase==='count'&&seen){
+    const p=Math.min(1,Math.max(0,(top_-d)/(top_-bottom)));
+    $('fill').style.width=p*100+'%';
+    if(p>=$('depth').value/100)down=true;
+    else if(down&&p<=.3){down=false;$('count').textContent=++count;beep();say(String(count))}
+  }
+}
+</script>
+</body>
+</html>
